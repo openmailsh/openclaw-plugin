@@ -146,6 +146,8 @@ Credentials come from the channel config only. `--api-key`, `--base-url` and
 
 To browse Archive or a custom folder, list the folders in the inbox and use the returned numeric ID. [Folder commands](skills/openmail/SKILL.md#browse-a-folder)
 
+To open an inbox in Apple Mail, Outlook or Thunderbird over IMAP / SMTP, show its settings and create a key with mail access for that person. [Mail app commands](skills/openmail/SKILL.md#mail-apps-imap--smtp)
+
 ## Attachments
 
 1. **Extracted text in reply turns.** OpenMail parses PDF, DOCX, XLSX, PPTX, CSV and
