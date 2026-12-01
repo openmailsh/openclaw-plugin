@@ -128,6 +128,15 @@ const messageHelp = step("bundled CLI exposes message search", () =>
 );
 if (!/^\s+search --query\b/m.test(messageHelp)) fail("bundled CLI cannot search messages", messageHelp);
 
+const inboxHelp = step("bundled CLI exposes mail app setup", () =>
+  run(["openmail", "--account", "validate", "--", "help", "inbox"]),
+);
+for (const command of ["mail-client --inbox-id", "keys update --inbox-id"]) {
+  if (!new RegExp(`^\\s+${command}\\b`, "m").test(inboxHelp)) {
+    fail(`bundled CLI is missing inbox ${command}`, inboxHelp);
+  }
+}
+
 const skills = step("list eligible skills", () => run(["skills", "list", "--eligible"]));
 if (!/\bopenmail\b/.test(skills)) fail("openmail skill is not eligible", skills);
 

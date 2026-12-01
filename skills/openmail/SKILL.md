@@ -212,6 +212,35 @@ To save the raw bytes, choose a separate output path for each attachment.
 openclaw openmail -- attachments get --message-id "<message-id>" --attachment-id "<attachment-id>" --out ./report-copy.pdf
 ```
 
+## Mail apps (IMAP / SMTP)
+
+A person can read and send from an inbox in Apple Mail, Outlook, Thunderbird
+or a phone mail app. Set this up only when the user asks. Show the settings,
+then mint a key with mail access for that person, one per person or device:
+
+```bash
+openclaw openmail -- inbox mail-client --inbox-id "<inbox-id>"   # username, servers, ports
+openclaw openmail -- inbox keys create --inbox-id "<inbox-id>" --name "Sam's iPhone" --mail-access --json
+openclaw openmail -- inbox keys update --inbox-id "<inbox-id>" --key-id "<key-id>" --mail-access false
+```
+
+The servers are `imap.openmail.sh:993` and `smtp.openmail.sh:465`, both
+SSL/TLS. The username is the inbox's full address and the password is the
+key's token, which is returned once. Give the token only to that person,
+directly; never put it in an email, a thread, a shared doc, a repo or a log.
+In a mail app the key can also delete mail and manage folders, so never hand
+out a key an agent uses.
+
+`--mail-access false` signs mail apps out within seconds; the key keeps
+working for the API. `inbox keys revoke` fails with `409 api_key_in_use`
+while mail access is on, so turn it off first. Mail the person reads in
+their mail app is marked read for you too.
+
+Creating, updating, listing and revoking keys needs a pod-scoped or
+account-wide channel key. With an inbox-scoped key only `mail-client` works;
+point the person to Inbox settings → IMAP / SMTP in
+https://console.openmail.sh instead.
+
 ## Rules
 
 - Use context you have. Told the user about mail from alice@example.com and
