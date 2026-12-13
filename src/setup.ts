@@ -356,7 +356,7 @@ export const openmailSetupContract = defineChannelSetupContract({
 export const openmailSetupPlugin: ChannelPlugin<ResolvedOpenMailAccount> = {
   id: OPENMAIL_CHANNEL_ID,
   meta: OPENMAIL_META,
-  capabilities: { chatTypes: ["direct"] },
+  capabilities: { chatTypes: ["direct"], media: true },
   setupContract: openmailSetupContract,
   config: {
     listAccountIds: listOpenMailAccountIds,
