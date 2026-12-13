@@ -9,6 +9,7 @@ import { buildAgentMainSessionKey } from "openclaw/plugin-sdk/routing";
 import { z } from "zod";
 import { OPENMAIL_CHANNEL_ID, resolveInboxMode, type ResolvedOpenMailAccount } from "./accounts.js";
 import { stageInboundAttachments, type StagedMedia } from "./media.js";
+import { collectReplyMedia, loadOutboundAttachments, replyBody } from "./outbound-attachments.js";
 import {
   attachmentLabel,
   OpenMailApi,
@@ -175,7 +176,7 @@ export function buildAgentText(params: {
   }
 
   return [
-    "New email. Whatever you write back is sent verbatim as the email body to the sender, in this thread: write only the email itself, no preamble or commentary. If you need to run a command first (e.g. to read an attachment), do it, then answer.",
+    "New email. Whatever you write back is sent verbatim as the email body to the sender, in this thread: write only the email itself, no preamble or commentary. To attach a file to this same email, add a line MEDIA:<path> for each file (a local path you can read); those lines are removed from the body. Do not also run `openclaw openmail -- send` for this reply, and do not end the turn with NO_REPLY: the first sends a second email and the second becomes a placeholder. If you need to run a command first (e.g. to read an attachment), do it, then answer.",
     "",
     header.join("\n"),
     "",
@@ -392,9 +393,18 @@ export async function dispatchOpenMailMessage(params: {
           ctxPayload,
           delivery: {
             deliver: async (payload) => {
-              const text = typeof payload.text === "string" ? payload.text.trim() : "";
-              if (!text) return { visibleReplySent: false };
-              await api.sendReply({ inboxId, to: sender.address, threadId, body: text });
+              const collected = collectReplyMedia(payload);
+              if (!collected.text && collected.sources.length === 0) return { visibleReplySent: false };
+              const files = await loadOutboundAttachments(collected.sources);
+              const body = replyBody(collected.text, files.length);
+              if (!body) return { visibleReplySent: false };
+              await api.sendReply({
+                inboxId,
+                to: sender.address,
+                threadId,
+                body,
+                ...(files.length ? { attachments: files } : {}),
+              });
               ctx.setStatus({ ...ctx.getStatus(), accountId: ctx.accountId, lastOutboundAt: Date.now() });
               return { visibleReplySent: true };
             },

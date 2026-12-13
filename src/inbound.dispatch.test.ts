@@ -1,3 +1,6 @@
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import type { ChannelGatewayContext } from "openclaw/plugin-sdk/channel-contract";
 import { resolveOpenMailAccount, type ResolvedOpenMailAccount } from "./accounts.js";
@@ -157,6 +160,61 @@ describe("dispatchOpenMailMessage channel replies", () => {
     expect(api.sendReply).toHaveBeenCalledExactlyOnceWith({
       inboxId: "inb_1", to: "ada@example.com", threadId: "thr_1", body: "Thanks, Ada",
     });
+  });
+
+  it("attaches every file on the reply payload to that one email", async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), "openmail-reply-"));
+    try {
+      const csv = path.join(dir, "report.csv");
+      const pdf = path.join(dir, "notes.pdf");
+      await writeFile(csv, "a,b\n");
+      await writeFile(pdf, "%PDF");
+      const { ctx, api, run } = harness(apiMessage);
+      await dispatchOpenMailMessage({ ctx, event, api });
+      const turn = await run.mock.results[0].value as { delivery: { deliver(payload: unknown): Promise<{ visibleReplySent: boolean }> } };
+      const result = await turn.delivery.deliver({
+        text: `The export is attached.\nMEDIA:${csv}\n`,
+        mediaUrl: csv,
+        mediaUrls: [pdf],
+      });
+      expect(result).toEqual({ visibleReplySent: true });
+      expect(api.sendReply).toHaveBeenCalledExactlyOnceWith({
+        inboxId: "inb_1",
+        to: "ada@example.com",
+        threadId: "thr_1",
+        body: "The export is attached.",
+        attachments: [
+          { filename: "report.csv", contentType: "text/csv", data: Buffer.from("a,b\n") },
+          { filename: "notes.pdf", contentType: "application/pdf", data: Buffer.from("%PDF") },
+        ],
+      });
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("sends a file-only reply and fails visibly when a file cannot be read", async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), "openmail-reply-"));
+    const csv = path.join(dir, "report.csv");
+    await writeFile(csv, "a,b\n");
+    try {
+      const { ctx, api, run } = harness(apiMessage);
+      await dispatchOpenMailMessage({ ctx, event, api });
+      const turn = await run.mock.results[0].value as { delivery: { deliver(payload: unknown): Promise<unknown> } };
+      await turn.delivery.deliver({ text: "", mediaUrls: [csv] });
+      expect(api.sendReply).toHaveBeenCalledExactlyOnceWith({
+        inboxId: "inb_1",
+        to: "ada@example.com",
+        threadId: "thr_1",
+        body: "See attached.",
+        attachments: [{ filename: "report.csv", contentType: "text/csv", data: Buffer.from("a,b\n") }],
+      });
+      await expect(turn.delivery.deliver({ text: "Here", mediaUrls: ["/tmp/openmail-missing.csv"] })).rejects.toThrow(
+        /could not attach/i,
+      );
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 
   it.each([

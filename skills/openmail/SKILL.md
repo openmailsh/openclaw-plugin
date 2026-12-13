@@ -57,12 +57,28 @@ pod (`domain add`, then `inbox create --domain`).
 
 ## Replying (most common)
 
-Read the full thread before replying. Use the sender and owning inbox from
+Read the full thread before writing. Use the sender and owning inbox from
 the thread:
 
 ```bash
 openclaw openmail -- threads get --thread-id "<thread-id>" --json
+```
+
+**Channel mode.** When this turn started because an email arrived, the text
+you write at the end is already the reply, in that thread. Do not run
+`send --thread-id` for it: that delivers a second email. Do not end the turn
+with `NO_REPLY`: OpenClaw then sends a placeholder instead. To attach a file
+to this reply, add one `MEDIA:<path>` line per file. The line is not part of
+the email text, and the file goes on the same message. Sending the file with
+the message tool also stays in this thread when the recipient is the current
+sender, but the final text is emailed as well, so put the email and the file
+on the final reply.
+
+**Notify and tool mode**, and any new mail the user asked you to send:
+
+```bash
 openclaw openmail -- send --to "<sender>" --thread-id "<thread-id>" --body "Your reply."
+openclaw openmail -- send --to "<sender>" --thread-id "<thread-id>" --body "The report is attached." --attach ./report.csv
 ```
 
 Replies in a thread get a `Re:` subject and the quoted original automatically.

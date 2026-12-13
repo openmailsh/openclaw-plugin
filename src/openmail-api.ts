@@ -71,6 +71,12 @@ export type SendResult = {
   [key: string]: unknown;
 };
 
+export type SendAttachment = {
+  filename: string;
+  contentType: string;
+  data: Buffer;
+};
+
 export class OpenMailApiError extends Error {
   constructor(
     message: string,
@@ -264,7 +270,8 @@ export class OpenMailApi {
 
   /**
    * Reply in an existing thread. The API derives "Re: <subject>" from the
-   * thread, so no subject is sent. `to` is the original sender.
+   * thread, so no subject is sent. `to` is the original sender. Files go on
+   * the same message as multipart `attachments`.
    */
   async sendReply(params: {
     inboxId: string;
@@ -272,19 +279,15 @@ export class OpenMailApi {
     threadId: string;
     body: string;
     subject?: string;
+    attachments?: SendAttachment[];
   }): Promise<SendResult> {
-    const payload: Record<string, unknown> = {
+    return this.sendMessage(params.inboxId, {
       to: params.to,
       body: params.body,
       threadId: params.threadId,
-    };
-    if (params.subject) payload.subject = params.subject;
-    return (await this.request(
-      "POST",
-      `/v1/inboxes/${encodeURIComponent(params.inboxId)}/send`,
-      payload,
-      { "Idempotency-Key": randomUUID() },
-    )) as SendResult;
+      subject: params.subject,
+      attachments: params.attachments,
+    });
   }
 
   async sendNew(params: {
@@ -292,13 +295,44 @@ export class OpenMailApi {
     to: string;
     subject: string;
     body: string;
+    attachments?: SendAttachment[];
   }): Promise<SendResult> {
-    return (await this.request(
-      "POST",
-      `/v1/inboxes/${encodeURIComponent(params.inboxId)}/send`,
-      { to: params.to, subject: params.subject, body: params.body },
-      { "Idempotency-Key": randomUUID() },
-    )) as SendResult;
+    return this.sendMessage(params.inboxId, params);
+  }
+
+  private async sendMessage(
+    inboxId: string,
+    params: {
+      to: string;
+      body: string;
+      threadId?: string;
+      subject?: string;
+      attachments?: SendAttachment[];
+    },
+  ): Promise<SendResult> {
+    const attachments = params.attachments ?? [];
+    const idempotency = { "Idempotency-Key": randomUUID() };
+    const path = `/v1/inboxes/${encodeURIComponent(inboxId)}/send`;
+    if (attachments.length === 0) {
+      const payload: Record<string, unknown> = { to: params.to, body: params.body };
+      if (params.threadId) payload.threadId = params.threadId;
+      if (params.subject) payload.subject = params.subject;
+      return (await this.request("POST", path, payload, idempotency)) as SendResult;
+    }
+    const form = new FormData();
+    form.append("to", params.to);
+    form.append("body", params.body);
+    if (params.threadId) form.append("threadId", params.threadId);
+    if (params.subject) form.append("subject", params.subject);
+    for (const file of attachments) {
+      form.append(
+        "attachments",
+        new Blob([new Uint8Array(file.data)], { type: file.contentType }),
+        file.filename,
+      );
+    }
+    // No Content-Type: fetch sets the multipart boundary.
+    return (await this.request("POST", path, form, idempotency)) as SendResult;
   }
 
   private async request(
@@ -307,15 +341,16 @@ export class OpenMailApi {
     body?: unknown,
     extraHeaders: Record<string, string> = {},
   ): Promise<unknown> {
+    const form = typeof FormData !== "undefined" && body instanceof FormData;
     const response = await fetch(`${this.baseUrl}${path}`, {
       method,
       headers: {
         ...CLIENT_HEADERS,
         Authorization: `Bearer ${this.apiKey}`,
-        "Content-Type": "application/json",
+        ...(form ? {} : { "Content-Type": "application/json" }),
         ...extraHeaders,
       },
-      body: body === undefined ? undefined : JSON.stringify(body),
+      body: body === undefined ? undefined : form ? (body as FormData) : JSON.stringify(body),
     });
     const text = await response.text();
     const parsed = tryParseJson(text);
