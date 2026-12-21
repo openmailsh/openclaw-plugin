@@ -50,8 +50,23 @@ type OpenMailChannelRuntime = Pick<
   "inbound" | "reply" | "routing" | "session"
 >;
 
-/** Main-session wake used by notify mode; injectable for tests. */
-export type NotifyRuntime = Pick<PluginRuntime["system"], "enqueueSystemEvent" | "requestHeartbeat">;
+/**
+ * Main-session wake used by notify mode; injectable for tests. OpenClaw
+ * 2026.12 removed `requestHeartbeat` in favour of `enqueueSessionEvent`, which
+ * older hosts lack, so both shapes are optional and detected at runtime.
+ */
+export type NotifyRuntime = Pick<PluginRuntime["system"], "enqueueSystemEvent"> & {
+  requestHeartbeat?: PluginRuntime["system"]["requestHeartbeat"];
+  enqueueSessionEvent?: (
+    text: string,
+    options: {
+      agentId: string;
+      sessionKey: string;
+      contextKey?: string;
+      createIfMissing?: true;
+    },
+  ) => { accepted: Promise<{ ok: true } | { ok: false; error: string }> };
+};
 
 /** "Name <addr>" -> { name, address } */
 export function parseAddress(raw: string): { name?: string; address: string } {
@@ -268,20 +283,36 @@ export async function dispatchOpenMailMessage(params: {
   });
 
   if (mode === "notify" || !wantsReply(classification)) {
-    const system = params.notifyRuntime ?? getOpenMailRuntime().system;
+    const system: NotifyRuntime = params.notifyRuntime ?? getOpenMailRuntime().system;
     const sessionKey = buildAgentMainSessionKey({ agentId: route.agentId });
-    const queued = system.enqueueSystemEvent(buildMailNotice(ctx.accountId, message.threadId), {
-      sessionKey,
-      contextKey: `openmail:${ctx.accountId}:${message.id}`,
-    });
-    if (!queued) return { kind: "dropped", reason: "system event queue refused the notification" };
-    system.requestHeartbeat({
-      source: "other",
-      intent: "immediate",
-      reason: `openmail:${ctx.accountId}:new-mail`,
-      agentId: route.agentId,
-      sessionKey,
-    });
+    const notice = buildMailNotice(ctx.accountId, message.threadId);
+    const contextKey = `openmail:${ctx.accountId}:${message.id}`;
+    if (typeof system.requestHeartbeat === "function") {
+      const queued = system.enqueueSystemEvent(notice, { sessionKey, contextKey });
+      if (!queued) return { kind: "dropped", reason: "system event queue refused the notification" };
+      system.requestHeartbeat({
+        source: "other",
+        intent: "immediate",
+        reason: `openmail:${ctx.accountId}:new-mail`,
+        agentId: route.agentId,
+        sessionKey,
+      });
+    } else if (typeof system.enqueueSessionEvent === "function") {
+      // New mail is fresh work, so the main session may be created for it (a
+      // new install has none). No idempotency key: the host accepts one only in
+      // a plugin request scope, which a websocket event is not, and ingress
+      // already dedupes events.
+      const receipt = system.enqueueSessionEvent(notice, {
+        agentId: route.agentId,
+        sessionKey,
+        contextKey,
+        createIfMissing: true,
+      });
+      const admission = await receipt.accepted;
+      if (!admission.ok) throw new Error(`OpenMail notice was not admitted: ${admission.error}`);
+    } else {
+      throw new Error("This OpenClaw version cannot wake the main session for OpenMail notify mode");
+    }
     if (mode === "channel") {
       ctx.log?.info?.(
         `openmail: ${classification.category ?? "non-replyable"} mail from ${sender.address} announced without a reply turn`,
