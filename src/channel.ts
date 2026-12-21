@@ -20,6 +20,7 @@ import { OpenMailApi } from "./openmail-api.js";
 import {
   ATTACHMENT_ONLY_BODY,
   loadOutboundAttachments,
+  type OutboundMediaPolicy,
   replyBody,
 } from "./outbound-attachments.js";
 import { collectRuntimeConfigAssignments, secretTargetRegistryEntries } from "./secret-contract.js";
@@ -158,7 +159,11 @@ export const openmailPlugin: ChannelPlugin<ResolvedOpenMailAccount, OpenMailProb
           return deliverOutbound({
             ...ctx,
             mediaSources: [mediaUrl],
-            readFile: ctx.mediaReadFile,
+            media: {
+              mediaAccess: ctx.mediaAccess,
+              mediaLocalRoots: ctx.mediaLocalRoots,
+              mediaReadFile: ctx.mediaReadFile,
+            },
           });
         },
       },
@@ -172,7 +177,7 @@ async function deliverOutbound(params: {
   accountId?: string | null;
   threadId?: string | number | null;
   mediaSources?: string[];
-  readFile?: (filePath: string) => Promise<Buffer>;
+  media?: OutboundMediaPolicy;
 }): Promise<{ messageId: string }> {
   const account = resolveOpenMailAccount({ cfg: params.cfg, accountId: params.accountId });
   if (!account.apiKey || !(account.inboxId || account.podId)) {
@@ -181,7 +186,7 @@ async function deliverOutbound(params: {
   const api = new OpenMailApi(account.baseUrl, account.apiKey);
   const address = stripPrefix(params.to);
   const files = params.mediaSources?.length
-    ? await loadOutboundAttachments(params.mediaSources, { readFile: params.readFile })
+    ? await loadOutboundAttachments(params.mediaSources, params.media)
     : [];
   const body = replyBody(params.text ?? "", files.length);
   if (!body) throw new Error("OpenMail send requires text or an attachment");

@@ -1,4 +1,4 @@
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
@@ -50,7 +50,11 @@ const apiMessage: OpenMailMessage = {
 const mailNotice = "Tell the user that new mail arrived in OpenMail. Open the thread only if the user asks.";
 const apiThreadId = "f7ceaf86-b692-41e1-83c2-58af3cc47d41";
 
-function harness(found: OpenMailMessage | null, overrides: Partial<ResolvedOpenMailAccount> = {}) {
+function harness(
+  found: OpenMailMessage | null,
+  overrides: Partial<ResolvedOpenMailAccount> = {},
+  cfg: Record<string, unknown> = {},
+) {
   const run = vi.fn(async (params: { adapter: { ingest: (raw: unknown) => unknown; resolveTurn: (i: unknown) => Promise<unknown> } }) => {
     const ingested = params.adapter.ingest(event) as { id: string };
     return await params.adapter.resolveTurn(ingested);
@@ -59,7 +63,7 @@ function harness(found: OpenMailMessage | null, overrides: Partial<ResolvedOpenM
   const ctx = {
     account: { ...account, ...overrides },
     accountId: overrides.accountId ?? account.accountId,
-    cfg: {},
+    cfg,
     log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
     setStatus: vi.fn(),
     getStatus: vi.fn(() => ({})),
@@ -162,20 +166,28 @@ describe("dispatchOpenMailMessage channel replies", () => {
     });
   });
 
+  // Files must live under the agent's media roots (its workspace here), the
+  // same rule OpenClaw applies to every other channel.
+  async function workspace() {
+    const dir = await realpath(await mkdtemp(path.join(tmpdir(), "openmail-reply-")));
+    return { dir, cfg: { agents: { defaults: { workspace: dir } } } };
+  }
+  type Turn = { delivery: { deliver(payload: unknown): Promise<{ visibleReplySent: boolean }> } };
+
   it("attaches every file on the reply payload to that one email", async () => {
-    const dir = await mkdtemp(path.join(tmpdir(), "openmail-reply-"));
+    const { dir, cfg } = await workspace();
     try {
       const csv = path.join(dir, "report.csv");
       const pdf = path.join(dir, "notes.pdf");
       await writeFile(csv, "a,b\n");
-      await writeFile(pdf, "%PDF");
-      const { ctx, api, run } = harness(apiMessage);
+      await writeFile(pdf, "%PDF-1.4\n");
+      const { ctx, api, run } = harness(apiMessage, {}, cfg);
       await dispatchOpenMailMessage({ ctx, event, api });
-      const turn = await run.mock.results[0].value as { delivery: { deliver(payload: unknown): Promise<{ visibleReplySent: boolean }> } };
+      const turn = (await run.mock.results[0].value) as Turn;
       const result = await turn.delivery.deliver({
-        text: `The export is attached.\nMEDIA:${csv}\n`,
+        text: "The export is attached.",
         mediaUrl: csv,
-        mediaUrls: [pdf],
+        mediaUrls: [pdf, csv],
       });
       expect(result).toEqual({ visibleReplySent: true });
       expect(api.sendReply).toHaveBeenCalledExactlyOnceWith({
@@ -184,8 +196,8 @@ describe("dispatchOpenMailMessage channel replies", () => {
         threadId: "thr_1",
         body: "The export is attached.",
         attachments: [
-          { filename: "report.csv", contentType: "text/csv", data: Buffer.from("a,b\n") },
-          { filename: "notes.pdf", contentType: "application/pdf", data: Buffer.from("%PDF") },
+          expect.objectContaining({ filename: "report.csv", data: Buffer.from("a,b\n") }),
+          expect.objectContaining({ filename: "notes.pdf", contentType: "application/pdf" }),
         ],
       });
     } finally {
@@ -193,28 +205,56 @@ describe("dispatchOpenMailMessage channel replies", () => {
     }
   });
 
-  it("sends a file-only reply and fails visibly when a file cannot be read", async () => {
-    const dir = await mkdtemp(path.join(tmpdir(), "openmail-reply-"));
-    const csv = path.join(dir, "report.csv");
-    await writeFile(csv, "a,b\n");
+  it("sends a file-only reply under the original file name", async () => {
+    const { dir, cfg } = await workspace();
     try {
-      const { ctx, api, run } = harness(apiMessage);
+      const staged = path.join(dir, "report---6c28c75d-73ab-4cd9-94a8-baf364b3550a.csv");
+      await writeFile(staged, "a,b\n");
+      const { ctx, api, run } = harness(apiMessage, {}, cfg);
       await dispatchOpenMailMessage({ ctx, event, api });
-      const turn = await run.mock.results[0].value as { delivery: { deliver(payload: unknown): Promise<unknown> } };
-      await turn.delivery.deliver({ text: "", mediaUrls: [csv] });
-      expect(api.sendReply).toHaveBeenCalledExactlyOnceWith({
-        inboxId: "inb_1",
-        to: "ada@example.com",
-        threadId: "thr_1",
-        body: "See attached.",
-        attachments: [{ filename: "report.csv", contentType: "text/csv", data: Buffer.from("a,b\n") }],
-      });
-      await expect(turn.delivery.deliver({ text: "Here", mediaUrls: ["/tmp/openmail-missing.csv"] })).rejects.toThrow(
-        /could not attach/i,
+      const turn = (await run.mock.results[0].value) as Turn;
+      await turn.delivery.deliver({ text: "", mediaUrls: [staged] });
+      expect(api.sendReply).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({
+          body: "See attached.",
+          attachments: [expect.objectContaining({ filename: "report.csv", data: Buffer.from("a,b\n") })],
+        }),
       );
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
+  });
+
+  it("sends nothing when a file is outside the agent's media roots or missing", async () => {
+    const { dir, cfg } = await workspace();
+    try {
+      const { ctx, api, run } = harness(apiMessage, {}, cfg);
+      await dispatchOpenMailMessage({ ctx, event, api });
+      const turn = (await run.mock.results[0].value) as Turn;
+      await expect(turn.delivery.deliver({ text: "Here", mediaUrls: ["/etc/hosts"] })).rejects.toThrow();
+      await expect(
+        turn.delivery.deliver({ text: "Here", mediaUrls: [path.join(dir, "missing.csv")] }),
+      ).rejects.toThrow();
+      expect(api.sendReply).not.toHaveBeenCalled();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("leaves MEDIA: text the host did not turn into a file as text", async () => {
+    // OpenClaw keeps a MEDIA: line as text when it is in a code block or
+    // the path was refused. Re-parsing it here would bypass that check.
+    const { ctx, api, run } = harness(apiMessage);
+    await dispatchOpenMailMessage({ ctx, event, api });
+    const turn = (await run.mock.results[0].value) as Turn;
+    const text = "Put this in your config:\n\n```\nMEDIA:/etc/hosts\n```";
+    await turn.delivery.deliver({ text });
+    expect(api.sendReply).toHaveBeenCalledExactlyOnceWith({
+      inboxId: "inb_1",
+      to: "ada@example.com",
+      threadId: "thr_1",
+      body: text,
+    });
   });
 
   it.each([

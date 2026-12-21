@@ -1,4 +1,4 @@
-import { mkdtemp, rm, truncate, writeFile } from "node:fs/promises";
+import { mkdtemp, realpath, rm, truncate, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -16,60 +16,74 @@ afterEach(async () => {
 });
 
 async function tempDir(): Promise<string> {
-  const dir = await mkdtemp(path.join(tmpdir(), "openmail-attach-"));
+  const dir = await realpath(await mkdtemp(path.join(tmpdir(), "openmail-attach-")));
   dirs.push(dir);
   return dir;
 }
 
 describe("collectReplyMedia", () => {
-  it("keeps text and takes host media plus MEDIA lines, once each", () => {
+  it("takes the host's media fields once each and leaves the text alone", () => {
     const collected = collectReplyMedia({
-      text: "Here is the export.\nMEDIA:/tmp/report.csv\nMEDIA:</tmp/extra.pdf>\nThanks.",
+      text: "  Here is the export.\nMEDIA:/tmp/not-parsed.csv\n",
       mediaUrl: "/tmp/report.csv",
-      mediaUrls: ["/tmp/notes.txt", "  "],
+      mediaUrls: ["/tmp/notes.txt", "  ", "/tmp/report.csv"],
     });
-    expect(collected.text).toBe("Here is the export.\nThanks.");
-    expect(collected.sources).toEqual(["/tmp/report.csv", "/tmp/notes.txt", "/tmp/extra.pdf"]);
-  });
-
-  it("treats a file URL and its path as the same file", () => {
-    const collected = collectReplyMedia({
-      text: "MEDIA:file:///tmp/report.csv",
-      mediaUrls: ["/tmp/report.csv"],
-    });
-    expect(collected.sources).toEqual(["/tmp/report.csv"]);
-    expect(collected.text).toBe("");
+    expect(collected.text).toBe("Here is the export.\nMEDIA:/tmp/not-parsed.csv");
+    expect(collected.sources).toEqual(["/tmp/report.csv", "/tmp/notes.txt"]);
   });
 });
 
 describe("loadOutboundAttachments", () => {
-  it("reads a local file, and uses the host reader for every source when one is given", async () => {
+  it("loads a file under an allowed root with its type", async () => {
     const dir = await tempDir();
     const csv = path.join(dir, "report.csv");
     await writeFile(csv, "a,b\n1,2\n");
-    const fromDisk = await loadOutboundAttachments([csv]);
-    expect(fromDisk).toEqual([
-      { filename: "report.csv", contentType: "text/csv", data: Buffer.from("a,b\n1,2\n") },
-    ]);
-
-    const readFile = async (filePath: string) => Buffer.from(`via-host:${filePath}`);
-    const fromHost = await loadOutboundAttachments(["/sandbox/report.pdf"], { readFile });
-    expect(fromHost).toEqual([
-      { filename: "report.pdf", contentType: "application/pdf", data: Buffer.from("via-host:/sandbox/report.pdf") },
-    ]);
+    const [file] = await loadOutboundAttachments([csv], { mediaLocalRoots: [dir] });
+    expect(file.filename).toBe("report.csv");
+    expect(file.contentType).toMatch(/^text\/csv/);
+    expect(file.data).toEqual(Buffer.from("a,b\n1,2\n"));
   });
 
-  it("refuses a URL and a missing file instead of sending without it", async () => {
-    await expect(loadOutboundAttachments(["https://example.com/report.csv"])).rejects.toThrow(/local file path/);
-    await expect(loadOutboundAttachments(["/tmp/openmail-missing-report.csv"])).rejects.toThrow(/could not attach/i);
+  it("refuses a file outside the allowed roots", async () => {
+    const dir = await tempDir();
+    const other = await tempDir();
+    const csv = path.join(other, "secret.csv");
+    await writeFile(csv, "a,b\n");
+    await expect(loadOutboundAttachments([csv], { mediaLocalRoots: [dir] })).rejects.toThrow(/allowed/i);
+    await expect(loadOutboundAttachments(["/etc/hosts"], { mediaLocalRoots: [dir] })).rejects.toThrow();
   });
 
-  it("refuses a file over the cap before reading it", async () => {
+  it("goes through the host reader when one is given", async () => {
+    const seen: string[] = [];
+    const mediaReadFile = async (filePath: string) => {
+      seen.push(filePath);
+      return Buffer.from("%PDF-1.4\n");
+    };
+    const dir = await tempDir();
+    const pdf = path.join(dir, "report.pdf");
+    await writeFile(pdf, "%PDF-1.4\n");
+    const [file] = await loadOutboundAttachments([pdf], { mediaLocalRoots: [dir], mediaReadFile });
+    expect(seen.length).toBeGreaterThan(0);
+    expect(file).toMatchObject({ filename: "report.pdf", contentType: "application/pdf" });
+  });
+
+  it("refuses a file over the cap", async () => {
     const dir = await tempDir();
     const file = path.join(dir, "big.csv");
     await writeFile(file, "");
     await truncate(file, 11);
-    await expect(loadOutboundAttachments([file], { maxBytes: 10 })).rejects.toThrow(/11 bytes/);
+    await expect(loadOutboundAttachments([file], { mediaLocalRoots: [dir], maxBytes: 10 })).rejects.toThrow();
+  });
+
+  it("refuses files that are each under the cap but together over it", async () => {
+    const dir = await tempDir();
+    const a = path.join(dir, "a.csv");
+    const b = path.join(dir, "b.csv");
+    await writeFile(a, "123456");
+    await writeFile(b, "123456");
+    await expect(loadOutboundAttachments([a, b], { mediaLocalRoots: [dir], maxBytes: 10 })).rejects.toThrow(
+      /12 bytes; the limit is 10/,
+    );
   });
 });
 
