@@ -333,6 +333,31 @@ describe("dispatchOpenMailMessage notifications", () => {
     expect(notifyRuntime.enqueueSystemEvent).toHaveBeenCalledWith(mailNotice, expect.anything());
   });
 
+  it("wakes the main session with a session event on hosts without requestHeartbeat", async () => {
+    const { ctx, api, run } = harness({ ...apiMessage, threadId: apiThreadId }, { mode: "notify" });
+    const notifyRuntime = {
+      enqueueSystemEvent: vi.fn(() => true),
+      enqueueSessionEvent: vi.fn(() => ({ accepted: Promise.resolve({ ok: true as const }) })),
+    };
+    const out = await dispatchOpenMailMessage({ ctx, event, api, notifyRuntime });
+    expect(out).toEqual({ kind: "dispatched" });
+    expect(notifyRuntime.enqueueSessionEvent).toHaveBeenCalledExactlyOnceWith(
+      `${mailNotice}\nAccount: default\nThread: ${apiThreadId}`,
+      { agentId: "main", sessionKey: "agent:main:main", contextKey: "openmail:default:msg_1", createIfMissing: true },
+    );
+    expect(notifyRuntime.enqueueSystemEvent).not.toHaveBeenCalled();
+    expect(run).not.toHaveBeenCalled();
+  });
+
+  it("throws so the queue retries when the session event is not admitted", async () => {
+    const { ctx, api } = harness(apiMessage, { mode: "notify" });
+    const notifyRuntime = {
+      enqueueSystemEvent: vi.fn(() => true),
+      enqueueSessionEvent: vi.fn(() => ({ accepted: Promise.resolve({ ok: false as const, error: "busy" }) })),
+    };
+    await expect(dispatchOpenMailMessage({ ctx, event, api, notifyRuntime })).rejects.toThrow(/not admitted: busy/);
+  });
+
   it("still requires the API to know the message before notifying", async () => {
     const { ctx, api } = harness(null, { mode: "notify" });
     const notifyRuntime = { enqueueSystemEvent: vi.fn(() => true), requestHeartbeat: vi.fn() };
