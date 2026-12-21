@@ -22,16 +22,22 @@ jobs:
     outputs:
       tag: ${{ steps.src.outputs.tag }}
       sha: ${{ steps.src.outputs.sha }}
+      prerelease: ${{ steps.src.outputs.prerelease }}
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event.inputs.tag || github.ref }}
+      # A version with a suffix (0.1.19-rc.0) is a prerelease: npm `next`, not `latest`.
       - id: src
         env:
           TAG: ${{ github.event.inputs.tag || github.ref_name }}
         run: |
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          case "$(jq -r .version package.json)" in
+            *-*) echo "prerelease=true" >> "$GITHUB_OUTPUT" ;;
+            *) echo "prerelease=false" >> "$GITHUB_OUTPUT" ;;
+          esac
       - uses: pnpm/action-setup@v4
         with:
           version: 11
@@ -55,7 +61,7 @@ jobs:
       # prepublishOnly runs `pnpm check` (typecheck, tests, build, manifest, throwaway host).
       # No token: the registry trusts this repo + workflow via OIDC.
       - if: steps.published.outputs.skip != 'true'
-        run: npm publish --provenance --access public
+        run: npm publish --provenance --access public --tag ${{ steps.src.outputs.prerelease == 'true' && 'next' || 'latest' }}
       - if: steps.published.outputs.skip == 'true'
         run: pnpm check
       # The exact tarball npm got, for ClawHub below.
@@ -69,9 +75,11 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ steps.src.outputs.tag }}
+          PRERELEASE: ${{ steps.src.outputs.prerelease }}
         run: |
           gh release view "$TAG" >/dev/null 2>&1 \
-            || gh release create "$TAG" --title "$TAG" --generate-notes
+            || gh release create "$TAG" --title "$TAG" --generate-notes \
+              $([ "$PRERELEASE" = true ] && echo --prerelease)
 
   # Tag-push publishes to ClawHub need a token; OIDC-only is workflow_dispatch.
   # Waits for the security scan and fails the run if ClawHub blocks the release.
@@ -80,8 +88,10 @@ jobs:
   # under bun, but the workflow still invokes it with bun, so every publish fails
   # at "Run plugin validation". 911211fc is the last sha where both agree.
   # Move back to @main once https://github.com/openclaw/clawhub fixes the step.
+  # Prereleases stay off ClawHub: they are for testers installing from npm `next`.
   clawhub:
     needs: npm
+    if: needs.npm.outputs.prerelease != 'true'
     permissions:
       actions: read
       contents: read
