@@ -19,6 +19,7 @@ import { startOpenMailGatewayAccount } from "./gateway.js";
 import { OpenMailApi } from "./openmail-api.js";
 import {
   ATTACHMENT_ONLY_BODY,
+  collectReplyMedia,
   loadOutboundAttachments,
   type OutboundMediaPolicy,
   replyBody,
@@ -38,6 +39,9 @@ type OpenMailProbe =
 function stripPrefix(to: string): string {
   return to.replace(/^(openmail|email|mail):/i, "").trim();
 }
+
+// Not in the 2026.9 SDK types this plugin builds against; spread so older types accept it.
+const GROUPED_MEDIA = { sendPayloadGroupsMedia: true };
 
 export const openmailPlugin: ChannelPlugin<ResolvedOpenMailAccount, OpenMailProbe> =
   createChatChannelPlugin({
@@ -145,10 +149,37 @@ export const openmailPlugin: ChannelPlugin<ResolvedOpenMailAccount, OpenMailProb
     // Proactive sends (agent-initiated, cron, `openclaw message send`). In-thread
     // replies to inbound mail go through the turn's delivery adapter instead.
     // sendMedia is required: without it the host drops the file and still reports success.
+    // sendPayload with sendPayloadGroupsMedia makes one email carry every file of a
+    // multi-file send; without it the host calls sendMedia once per file, one email each.
+    // Hosts older than 2026.10 ignore the opt-in and keep the per-file path.
     outbound: {
       base: {
         deliveryMode: "direct",
         textChunkLimit: 100_000,
+        deliveryCapabilities: { durableFinal: { payload: true } },
+        ...GROUPED_MEDIA,
+        sendPayload: async (ctx) => {
+          const { text, sources } = collectReplyMedia(ctx.payload);
+          const result = await deliverOutbound({
+            ...ctx,
+            text,
+            mediaSources: sources,
+            media: {
+              mediaAccess: ctx.mediaAccess,
+              mediaLocalRoots: ctx.mediaLocalRoots,
+              mediaReadFile: ctx.mediaReadFile,
+            },
+            // The host requires a grouped sender to recheck cancellation and its own
+            // send authority after loading files and right before the API call.
+            beforeSend: async () => {
+              // signal is on the payload context from 2026.10; the 2026.9 types lack it.
+              (ctx as { signal?: AbortSignal }).signal?.throwIfAborted();
+              await ctx.onPlatformSendDispatch?.();
+              ctx.assertDirectAdapterHandoff?.();
+            },
+          });
+          return { channel: OPENMAIL_CHANNEL_ID, ...result };
+        },
       },
       attachedResults: {
         channel: OPENMAIL_CHANNEL_ID,
@@ -178,6 +209,7 @@ async function deliverOutbound(params: {
   threadId?: string | number | null;
   mediaSources?: string[];
   media?: OutboundMediaPolicy;
+  beforeSend?: () => Promise<void>;
 }): Promise<{ messageId: string }> {
   const account = resolveOpenMailAccount({ cfg: params.cfg, accountId: params.accountId });
   if (!account.apiKey || !(account.inboxId || account.podId)) {
@@ -195,6 +227,7 @@ async function deliverOutbound(params: {
     // Pod scope: answer from whichever inbox owns the thread.
     const inboxId = account.inboxId ?? (await api.listThreadMessages(thread))[0]?.inboxId;
     if (!inboxId) throw new Error(`OpenMail thread ${thread} is not visible to this account`);
+    await params.beforeSend?.();
     const result = await api.sendReply({
       inboxId,
       to: address,
@@ -210,6 +243,7 @@ async function deliverOutbound(params: {
       `OpenMail account "${account.accountId}" covers a whole pod; a new thread needs the sending inbox. Use: openclaw openmail -- send --inbox-id <id> --to ${address} --subject ... --body ...`,
     );
   }
+  await params.beforeSend?.();
   const result = await api.sendNew({
     inboxId: account.inboxId,
     to: address,
