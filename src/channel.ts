@@ -17,8 +17,20 @@ import {
 import { openmailChannelConfigSchema } from "./config-schema.js";
 import { startOpenMailGatewayAccount } from "./gateway.js";
 import { OpenMailApi } from "./openmail-api.js";
+import {
+  ATTACHMENT_ONLY_BODY,
+  collectReplyMedia,
+  loadOutboundAttachments,
+  type OutboundMediaPolicy,
+  replyBody,
+} from "./outbound-attachments.js";
 import { collectRuntimeConfigAssignments, secretTargetRegistryEntries } from "./secret-contract.js";
 import { OPENMAIL_META, openmailSetupPlugin } from "./setup.js";
+import {
+  buildOpenMailToolContext,
+  resolveOpenMailAutoThreadId,
+  sameOpenMailCorrespondent,
+} from "./threading.js";
 
 type OpenMailProbe =
   | { ok: true; address: string; error: null }
@@ -28,12 +40,15 @@ function stripPrefix(to: string): string {
   return to.replace(/^(openmail|email|mail):/i, "").trim();
 }
 
+// Not in the 2026.9 SDK types this plugin builds against; spread so older types accept it.
+const GROUPED_MEDIA = { sendPayloadGroupsMedia: true };
+
 export const openmailPlugin: ChannelPlugin<ResolvedOpenMailAccount, OpenMailProbe> =
   createChatChannelPlugin({
     base: {
       id: OPENMAIL_CHANNEL_ID,
       meta: OPENMAIL_META,
-      capabilities: { chatTypes: ["direct"], threads: true },
+      capabilities: { chatTypes: ["direct"], threads: true, media: true },
       setupContract: openmailSetupPlugin.setupContract,
       setupWizard: openmailSetupPlugin.setupWizard,
       reload: { configPrefixes: ["channels.openmail"] },
@@ -122,49 +137,130 @@ export const openmailPlugin: ChannelPlugin<ResolvedOpenMailAccount, OpenMailProb
         },
       },
     },
+    // A message-tool send inherits the current email thread only for the same
+    // correspondent. buildToolContext is what puts that thread on the tool context.
+    threading: {
+      buildToolContext: ({ context, hasRepliedRef }) =>
+        buildOpenMailToolContext({ context, hasRepliedRef }),
+      resolveAutoThreadId: ({ to, toolContext }) => resolveOpenMailAutoThreadId({ to, toolContext }),
+      matchesToolContextTarget: ({ target, toolContext }) =>
+        sameOpenMailCorrespondent(target, toolContext),
+    },
     // Proactive sends (agent-initiated, cron, `openclaw message send`). In-thread
     // replies to inbound mail go through the turn's delivery adapter instead.
+    // sendMedia is required: without it the host drops the file and still reports success.
+    // sendPayload with sendPayloadGroupsMedia makes one email carry every file of a
+    // multi-file send; without it the host calls sendMedia once per file, one email each.
+    // Hosts older than 2026.10 ignore the opt-in and keep the per-file path.
     outbound: {
       base: {
         deliveryMode: "direct",
         textChunkLimit: 100_000,
+        deliveryCapabilities: { durableFinal: { payload: true } },
+        ...GROUPED_MEDIA,
+        sendPayload: async (ctx) => {
+          const { text, sources } = collectReplyMedia(ctx.payload);
+          const result = await deliverOutbound({
+            ...ctx,
+            text,
+            mediaSources: sources,
+            media: {
+              mediaAccess: ctx.mediaAccess,
+              mediaLocalRoots: ctx.mediaLocalRoots,
+              mediaReadFile: ctx.mediaReadFile,
+            },
+            // The host requires a grouped sender to recheck cancellation and its own
+            // send authority after loading files and right before the API call.
+            beforeSend: async () => {
+              // signal is on the payload context from 2026.10; the 2026.9 types lack it.
+              (ctx as { signal?: AbortSignal }).signal?.throwIfAborted();
+              await ctx.onPlatformSendDispatch?.();
+              ctx.assertDirectAdapterHandoff?.();
+            },
+          });
+          return { channel: OPENMAIL_CHANNEL_ID, ...result };
+        },
       },
       attachedResults: {
         channel: OPENMAIL_CHANNEL_ID,
-        sendText: async ({ cfg, to, text, accountId, threadId }) => {
-          const account = resolveOpenMailAccount({ cfg, accountId });
-          if (!account.apiKey || !(account.inboxId || account.podId)) {
-            throw new Error("OpenMail account is not configured");
-          }
-          const api = new OpenMailApi(account.baseUrl, account.apiKey);
-          const address = stripPrefix(to);
-          const thread = threadId ? String(threadId) : undefined;
-          if (thread) {
-            // Pod scope: answer from whichever inbox owns the thread.
-            const inboxId = account.inboxId ?? (await api.listThreadMessages(thread))[0]?.inboxId;
-            if (!inboxId) throw new Error(`OpenMail thread ${thread} is not visible to this account`);
-            const result = await api.sendReply({ inboxId, to: address, threadId: thread, body: text });
-            return { messageId: String(result.id ?? result.messageId ?? "") };
-          }
-          if (!account.inboxId) {
-            // A pod has many possible senders; a bare address does not say which.
-            throw new Error(
-              `OpenMail account "${account.accountId}" covers a whole pod; a new thread needs the sending inbox. Use: openclaw openmail -- send --inbox-id <id> --to ${address} --subject ... --body ...`,
-            );
-          }
-          const result = await api.sendNew({
-            inboxId: account.inboxId,
-            to: address,
-            subject: firstLineAsSubject(text),
-            body: text,
+        sendText: async (ctx) => deliverOutbound(ctx),
+        sendMedia: async (ctx) => {
+          const mediaUrl = ctx.mediaUrl?.trim();
+          if (!mediaUrl) throw new Error("OpenMail media send requires a file");
+          return deliverOutbound({
+            ...ctx,
+            mediaSources: [mediaUrl],
+            media: {
+              mediaAccess: ctx.mediaAccess,
+              mediaLocalRoots: ctx.mediaLocalRoots,
+              mediaReadFile: ctx.mediaReadFile,
+            },
           });
-          return { messageId: String(result.id ?? result.messageId ?? "") };
         },
       },
     },
   });
 
-function firstLineAsSubject(text: string): string {
-  const line = text.split("\n").find((l) => l.trim())?.trim() ?? "Message from your agent";
-  return line.length > 78 ? `${line.slice(0, 75)}...` : line;
+async function deliverOutbound(params: {
+  cfg: OpenClawConfig;
+  to: string;
+  text?: string;
+  accountId?: string | null;
+  threadId?: string | number | null;
+  mediaSources?: string[];
+  media?: OutboundMediaPolicy;
+  beforeSend?: () => Promise<void>;
+}): Promise<{ messageId: string }> {
+  const account = resolveOpenMailAccount({ cfg: params.cfg, accountId: params.accountId });
+  if (!account.apiKey || !(account.inboxId || account.podId)) {
+    throw new Error("OpenMail account is not configured");
+  }
+  const api = new OpenMailApi(account.baseUrl, account.apiKey);
+  const address = stripPrefix(params.to);
+  const files = params.mediaSources?.length
+    ? await loadOutboundAttachments(params.mediaSources, params.media)
+    : [];
+  const body = replyBody(params.text ?? "", files.length);
+  if (!body) throw new Error("OpenMail send requires text or an attachment");
+  const thread = params.threadId ? String(params.threadId) : undefined;
+  if (thread) {
+    // Pod scope: answer from whichever inbox owns the thread.
+    const inboxId = account.inboxId ?? (await api.listThreadMessages(thread))[0]?.inboxId;
+    if (!inboxId) throw new Error(`OpenMail thread ${thread} is not visible to this account`);
+    await params.beforeSend?.();
+    const result = await api.sendReply({
+      inboxId,
+      to: address,
+      threadId: thread,
+      body,
+      ...(files.length ? { attachments: files } : {}),
+    });
+    return { messageId: String(result.id ?? result.messageId ?? "") };
+  }
+  if (!account.inboxId) {
+    // A pod has many possible senders; a bare address does not say which.
+    throw new Error(
+      `OpenMail account "${account.accountId}" covers a whole pod; a new thread needs the sending inbox. Use: openclaw openmail -- send --inbox-id <id> --to ${address} --subject ... --body ...`,
+    );
+  }
+  await params.beforeSend?.();
+  const result = await api.sendNew({
+    inboxId: account.inboxId,
+    to: address,
+    subject: firstLineAsSubject(body, files),
+    body,
+    ...(files.length ? { attachments: files } : {}),
+  });
+  return { messageId: String(result.id ?? result.messageId ?? "") };
+}
+
+function firstLineAsSubject(text: string, files: { filename: string }[]): string {
+  const line = text.split("\n").find((l) => l.trim())?.trim();
+  const usable =
+    line && line !== ATTACHMENT_ONLY_BODY
+      ? line
+      : files[0]
+        ? `File: ${files[0].filename}`
+        : "Message from your agent";
+  return usable.length > 78 ? `${usable.slice(0, 75)}...` : usable;
 }
