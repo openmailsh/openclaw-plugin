@@ -1,9 +1,10 @@
 name: Team approval
 
-# Never check out or run pull request code here: pull_request_target runs from
-# the base branch with a write token.
+# GitHub blocks pull_request_target on public repositories by default, so this
+# runs on pull_request. Team members push branches here, which gets a write
+# token; fork PRs get a read-only one and still need a person to approve.
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, reopened, synchronize, ready_for_review]
 
 permissions:
