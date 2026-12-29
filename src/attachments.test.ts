@@ -50,7 +50,7 @@ describe("same-named message attachments", () => {
 
   it("stages distinct files under their original names and handles ID-less messages", async () => {
     const api = new OpenMailApi(baseUrl, "om_test");
-    const [listed] = await api.listThreadMessages("thread");
+    const [listed] = (await api.threadPage("thread")).messages;
     expect(listed.attachments).toEqual(attachments);
     const staged = await stageInboundAttachments({
       api,

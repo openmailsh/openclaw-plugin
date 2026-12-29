@@ -225,7 +225,7 @@ async function deliverOutbound(params: {
   const thread = params.threadId ? String(params.threadId) : undefined;
   if (thread) {
     // Pod scope: answer from whichever inbox owns the thread.
-    const inboxId = account.inboxId ?? (await api.listThreadMessages(thread))[0]?.inboxId;
+    const inboxId = account.inboxId ?? (await api.threadPage(thread, { limit: 1 })).inboxId;
     if (!inboxId) throw new Error(`OpenMail thread ${thread} is not visible to this account`);
     await params.beforeSend?.();
     const result = await api.sendReply({

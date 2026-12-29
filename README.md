@@ -141,6 +141,8 @@ openclaw openmail --account sales -- send --to a@b.com --thread-id <id> --body "
 openclaw openmail -- send --to alex@example.com --to sam@example.com --subject "Review" --body "Can you both review the proposal?"
 ```
 
+With CLI 0.17.0 or later, `threads get` returns the newest 50 messages by default, oldest first within each page. Set `--limit` to 1–100. When `hasMore` is true, repeat the command with `--before` and the first message ID (`data[0].id`) for older messages.
+
 Credentials come from the channel config only. `--api-key`, `--base-url` and
 `--state-path` are rejected; proxy env vars are stripped.
 

@@ -57,8 +57,7 @@ pod (`domain add`, then `inbox create --domain`).
 
 ## Replying (most common)
 
-Read the full thread before writing. Use the sender and owning inbox from
-the thread:
+Read the thread before writing. Use the sender and owning inbox from the thread. With CLI 0.17.0 or later, the newest 50 messages appear by default, oldest first within each page. Set `--limit` to 1–100. When `hasMore` is true, use `data[0].id` as `--before` to read earlier context.
 
 ```bash
 openclaw openmail -- threads get --thread-id "<thread-id>" --json
@@ -188,7 +187,8 @@ A successful send removes the draft. Handle other outcomes as follows.
 
 ```bash
 openclaw openmail -- threads list --is-read false --json    # unread threads
-openclaw openmail -- threads get --thread-id "<id>" --json  # full thread, oldest first
+openclaw openmail -- threads get --thread-id "<id>" --json  # newest page, oldest first
+openclaw openmail -- threads get --thread-id "<id>" --limit 20 --before "<message-id>" --json
 openclaw openmail -- threads read --thread-id "<id>"        # mark handled
 openclaw openmail -- messages list --direction inbound --limit 20 --json
 openclaw openmail -- messages search --query "invoice acme" --json

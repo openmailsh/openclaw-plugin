@@ -202,13 +202,17 @@ export class OpenMailApi {
     return { kind: "ambiguous", inboxes };
   }
 
-  /** Messages in a thread, oldest first. Scoped keys only see their own inbox. */
-  async listThreadMessages(threadId: string): Promise<OpenMailMessage[]> {
+  /** One page, oldest first. Scoped keys only see their own inbox. */
+  async threadPage(threadId: string, options: { before?: string; limit?: number } = {}) {
+    const query = new URLSearchParams();
+    if (options.before) query.set("before", options.before);
+    if (options.limit !== undefined) query.set("limit", String(options.limit));
+    const path = `/v1/threads/${encodeURIComponent(threadId)}/messages`;
     const data = (await this.request(
-      "GET",
-      `/v1/threads/${encodeURIComponent(threadId)}/messages`,
-    )) as { data?: OpenMailMessage[]; messages?: OpenMailMessage[] };
-    return data.data ?? data.messages ?? [];
+      "GET", query.size ? `${path}?${query}` : path,
+    )) as { inboxId?: string; data?: OpenMailMessage[]; messages?: OpenMailMessage[]; hasMore?: boolean };
+    const messages = data.data ?? data.messages ?? [];
+    return { messages, inboxId: data.inboxId ?? messages[0]?.inboxId, hasMore: data.hasMore === true };
   }
 
   /**
@@ -219,8 +223,17 @@ export class OpenMailApi {
    */
   async findMessage(threadId: string, messageId: string): Promise<OpenMailMessage | null> {
     try {
-      const messages = await this.listThreadMessages(threadId);
-      return messages.find((m) => m.id === messageId) ?? null;
+      const seen = new Set<string>();
+      let before: string | undefined;
+      for (;;) {
+        const { messages, hasMore } = await this.threadPage(threadId, { before });
+        const message = messages.find(m => m.id === messageId);
+        if (message) return message;
+        if (!hasMore) return null;
+        before = messages[0]?.id;
+        if (!before || seen.has(before)) throw new Error("Cannot continue reading older thread messages");
+        seen.add(before);
+      }
     } catch (err) {
       if (err instanceof OpenMailApiError && (err.status === 404 || err.status === 403)) return null;
       throw err;
